@@ -1,7 +1,7 @@
 [project]
 name = "gencode-agent"
-version = "1.0.1"
-description = "A terminal coding agent (run `gencode`) that works in your current folder using Ollama or OpenRouter"
+version = "1.1.0"
+description = "A terminal coding agent (run `gencode`) that works in your current folder, offline with Ollama or with OpenRouter"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
