@@ -1,8 +1,8 @@
 # gencode
 
 A coding agent for your terminal. Open a folder, run `gencode`, and describe what you want: it explores the code,
-edits files, runs commands and reports back. It works fully offline with a local **Ollama** model, or with a
-hosted model through **OpenRouter**.
+edits files, runs commands and reports back. It works fully offline with an **Ollama** model, on this computer or
+on another machine on your network, or with a hosted model through **OpenRouter**.
 
 ## Install
 
@@ -22,14 +22,15 @@ gencode
 ```
 
 1. Choose a provider: `ollama` or `openrouter`.
-   - **Ollama**: enter the model name. Ollama must be running (default `http://localhost:11434`) and the model
-     pulled, e.g. `ollama pull qwen2.5-coder:14b`.
+   - **Ollama**: press Enter if it runs on this computer, or enter the address of the machine it runs on (see
+     [Ollama on another machine](#ollama-on-another-machine)). gencode checks the connection and lists that
+     machine's models; choose one by name or number. To add a model, run e.g. `ollama pull qwen2.5-coder:14b` there.
    - **OpenRouter**: enter your API key (hidden as you type), then the model name, e.g. `openai/gpt-4o-mini`.
 2. Type a request at `gencode>`. When the task is done you get the prompt back for the next one; follow-ups
    keep the conversation's context.
 3. Type `exit` (or press Ctrl+C at the empty prompt) to quit.
 
-The provider, key and model are kept in memory for that terminal session only. Nothing is written to disk, so
+The provider, address, key and model are kept in memory for that terminal session only. Nothing is written to disk, so
 each new terminal asks again.
 
 ## Choosing a model
@@ -37,6 +38,45 @@ each new terminal asks again.
 gencode relies on the model's built-in tool calling. With Ollama, check with `ollama show <model>`:
 `tools` must be listed under Capabilities, and `vision` too if you want to send images.
 Small models (around 8B) often struggle with multi-step edits; 14B+ coding models work much better.
+
+## Ollama on another machine
+
+One machine with a strong GPU can run the model for other computers. At
+`Where is Ollama running?`, enter its address:
+
+| You enter | gencode connects to |
+|---|---|
+| Enter (nothing) | the address shown: `OLLAMA_BASE_URL` if set, otherwise `http://localhost:11434` |
+| `192.168.1.50` or `gpu-pc` | port 11434 on that machine |
+| `192.168.1.50:8080` | port 8080 on that machine |
+| `https://ollama.example.com` | exactly that URL (port 443, or 80 for `http://`, if it has no port) |
+
+The model runs on that machine, using its GPU and memory, including the memory for `GENCODE_NUM_CTX`. gencode's
+tools run on your computer, so files are edited and commands run there. Your messages, images, and any file
+contents or command output the model sees are sent to the Ollama machine.
+
+**Set up the Ollama machine.** By default, Ollama only accepts connections from its own computer. On Windows:
+
+1. Run `setx OLLAMA_HOST 0.0.0.0`, then quit Ollama completely and start it again. (`0.0.0.0` is only for this
+   setting. In gencode, enter the machine's real IP address, which `ipconfig` shows.)
+2. In its firewall, allow incoming TCP port 11434, only from your LAN or from specific computers.
+3. Test from your own computer: `curl http://192.168.1.50:11434/api/tags` (`curl.exe` in PowerShell).
+
+On Linux or macOS, set the same `OLLAMA_HOST` variable for the Ollama service or app, restart it and allow the port.
+
+**Security.** Ollama has no password, and `http://` is not encrypted. Anyone who can reach the port can use
+Ollama, and may be able to download or delete its models. Only do this on a network you trust, and never open
+port 11434 to the internet. From outside, use a VPN or an SSH tunnel. gencode warns you about plain `http://`
+to a public address. It can't log in to a proxy in front of Ollama.
+
+**Good to know**
+
+- Connections to this computer and to private network addresses skip the system proxy.
+- Redirects are refused; enter the final address.
+- If several people share the machine, use the same `GENCODE_NUM_CTX` everywhere: different values can make
+  Ollama reload the model. Run `ollama ps` on the Ollama machine to check that the model runs 100% on its GPU.
+- The connection check gives up after about 5 seconds (finding a computer by name can take longer). Replies have
+  no time limit, because loading a model or reading a long prompt can take minutes.
 
 ## What it can do
 
@@ -92,10 +132,10 @@ the latest checklist and the latest turn are kept.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GENCODE_NUM_CTX` | `32768` | The context window Ollama allocates (sent as `num_ctx`). Larger needs more GPU memory: check `ollama show <model>` for the model's maximum and `ollama ps` to confirm it still runs 100% on the GPU |
+| `GENCODE_NUM_CTX` | `32768` | The context window Ollama allocates (sent as `num_ctx`). Larger needs more GPU memory on the machine running Ollama: check `ollama show <model>` for the model's maximum and `ollama ps` to confirm it still runs 100% on the GPU |
 | `GENCODE_CONTEXT_TOKENS` | see right | When to start trimming the conversation. Defaults to `GENCODE_NUM_CTX` for Ollama, where it can only be lowered; for OpenRouter, the model's context window capped at 128k to keep requests affordable |
 | `GENCODE_PARALLEL_TASKS` | `2` | How many sub-agents may run at once. A local GPU serves them one model at a time, so more is not always faster |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Where Ollama runs |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | The Ollama address offered at startup; press Enter to use it |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter API address |
 | `NO_COLOR` | unset | Set to turn off coloured diffs |
 

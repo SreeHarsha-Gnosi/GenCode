@@ -7,9 +7,9 @@ from .openrouter import create_openrouter
 PROVIDERS = ("ollama", "openrouter")
 
 
-def get_provider(name: str, api_key: str | None = None) -> Provider:
+def get_provider(name: str, api_key: str | None = None, base_url: str | None = None) -> Provider:
     if name == "ollama":
-        return create_ollama()
+        return create_ollama(base_url)
     if name == "openrouter":
         if not api_key:
             raise ValueError("openrouter needs an API key")

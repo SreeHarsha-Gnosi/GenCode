@@ -8,6 +8,15 @@ import threading
 from .agent.loop import AgentOptions, reset_cancel, run_agent
 from .images import clipboard_images, describe_image, extract_images, has_images, strip_images
 from .providers import PROVIDERS, get_provider
+from .providers.ollama import OllamaProvider
+from .providers.ollama_server import (
+    DEFAULT_BASE_URL,
+    OllamaConnectionError,
+    is_this_computer,
+    is_unencrypted_public,
+    list_models,
+    normalize_address,
+)
 from .terminal import FENCE, read_prompt
 from .tools import READ_ONLY_TOOLS, tools
 from .tools.task import make_task_tool
@@ -47,8 +56,9 @@ DEFAULT_CONTEXT_TOKENS = 128_000
 PRINT_LOCK = threading.RLock()
 
 
-def ask(label: str, secret: bool = False) -> str:
-    # keep asking until the user types something; Ctrl+C / Ctrl+D at a setup prompt leaves gencode
+def ask(label: str, secret: bool = False, default: str | None = None) -> str:
+    # keep asking until the user types something (or presses Enter to accept the default, if there is one);
+    # Ctrl+C / Ctrl+D at a setup prompt leaves gencode
     while True:
         try:
             value = (getpass.getpass(label) if secret else input(label)).strip()
@@ -59,6 +69,80 @@ def ask(label: str, secret: bool = False) -> str:
             sys.exit(0)
         if value:
             return value
+        if default is not None:
+            return default
+
+
+def default_ollama_address() -> str:
+    env = os.environ.get("OLLAMA_BASE_URL", "").strip()
+    if env:
+        try:
+            return normalize_address(env)
+        except ValueError as e:
+            print(f"  (OLLAMA_BASE_URL is ignored: {e})")
+    return DEFAULT_BASE_URL
+
+
+def match_model(answer: str, models: list[str]) -> str | None:
+    """The model the user means: its name (':latest' may be left out) or its number in the list."""
+    by_name = {m.lower(): m for m in models}
+    found = by_name.get(answer.lower()) or by_name.get(f"{answer.lower()}:latest")
+    if found is None and answer.isdecimal() and 1 <= int(answer) <= len(models):
+        found = models[int(answer) - 1]
+    return found
+
+
+def choose_model(base_url: str, models: list[str]) -> str:
+    print("Models there:")
+    for i, name in enumerate(models, 1):
+        print(f"  {i}. {name}")
+    while True:
+        answer = ask("Model (name or number): ")
+        found = match_model(answer, models)
+        if found is None and not answer.isdecimal():
+            try:  # it may have been pulled since the list was made
+                found = match_model(answer, list_models(base_url))
+            except OllamaConnectionError as e:
+                print(f"  {e}")
+                continue
+        if found:
+            return found
+        if answer.isdecimal():
+            print(f"  pick a number from 1 to {len(models)}, or type a model name")
+        else:
+            print(f"  {answer} is not on that machine; pick one from the list, or run `ollama pull {answer}` there first")
+
+
+def setup_ollama() -> tuple[Provider, str]:
+    default = default_ollama_address()
+    while True:
+        shown = "localhost" if default == DEFAULT_BASE_URL else default
+        answer = ask(f"Where is Ollama running? [Enter = {shown}, or an IP/URL]: ", default=default)
+        try:
+            base_url = normalize_address(answer)
+        except ValueError as e:
+            print(f"  {e}")
+            continue
+        default = base_url  # after a problem, Enter tries the same address again
+        print(f"Connecting to {base_url} ... ", end="", flush=True)
+        try:
+            models = list_models(base_url)
+        except OllamaConnectionError as e:
+            print(f"failed\n  {e}")
+            continue
+        print("OK")
+        if models:
+            break
+        print("  There are no models on that machine. Run `ollama pull <model>` there, then press Enter to check again.")
+
+    if not is_this_computer(base_url):
+        print("  Files and commands stay on this computer. Your messages, images, and any file contents or")
+        print("  command output the model sees are sent to that machine.")
+    if is_unencrypted_public(base_url):
+        print("  WARNING: this is a public address over plain http://, so all of that is sent unencrypted.")
+        print("  Use a VPN, an SSH tunnel or https:// instead. Type 'exit' to stop here.")
+    model = choose_model(base_url, models)
+    return get_provider("ollama", base_url=base_url), model
 
 
 def setup() -> tuple[Provider, str]:
@@ -74,7 +158,9 @@ def setup() -> tuple[Provider, str]:
             break
         print(f"  pick one of: {', '.join(PROVIDERS)}")
 
-    api_key = ask("OpenRouter API key (hidden): ", secret=True) if choice == "openrouter" else None
+    if choice == "ollama":
+        return setup_ollama()
+    api_key = ask("OpenRouter API key (hidden): ", secret=True)
     model = ask("Model name: ")
     return get_provider(choice, api_key), model
 
@@ -238,6 +324,8 @@ def attach_from_prompt(prompt: str) -> list[Image]:
 
 def recover_from_image_error(error: Exception, messages: list[Message]) -> None:
     """If the model rejected images, drop them from the history; otherwise every later request fails too."""
+    if isinstance(error, OllamaConnectionError):
+        return  # not about images, even if the server's name contains a word like "vision"
     text = str(error).lower()
     if has_images(messages) and any(word in text for word in IMAGE_ERROR_WORDS):
         removed = strip_images(messages)
@@ -256,8 +344,13 @@ def main() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     print(f"gencode - coding agent working in {os.getcwd()}\n(type 'exit' to quit)\n")
-    provider, model = setup()
-    print(f"\nUsing {provider.name}/{model}. Ask me to do something.")
+    try:
+        provider, model = setup()
+    except KeyboardInterrupt:  # Ctrl+C while connecting
+        print()
+        return
+    where = f" at {provider.base_url}" if isinstance(provider, OllamaProvider) else ""
+    print(f"\nUsing {provider.name}/{model}{where}. Ask me to do something.")
     print(f"Pasted multi-line text is sent as one message; to type several lines, put {FENCE} on a line before and after.")
     print(f"Images: write @path/to/screenshot.png, drag an image file into the terminal, or type {PASTE_COMMAND} for the clipboard.")
     budget, why = resolve_context_budget(provider, model)

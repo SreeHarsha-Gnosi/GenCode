@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
 import urllib.request
 from typing import Any, Iterator
 
-from ._ssl import ssl_context
+from .ollama_server import DEFAULT_BASE_URL, OllamaConnectionError, explain_connection_error, open_ollama
 from ..images import limit_images
 from ..types import (
     AssistantMessage,
@@ -22,7 +23,6 @@ from ..types import (
     Usage,
 )
 
-DEFAULT_BASE_URL = "http://localhost:11434"
 DEFAULT_NUM_CTX = 32768  # override with GENCODE_NUM_CTX; Ollama's own default is only 4096
 
 
@@ -76,12 +76,21 @@ class OllamaProvider:
         base_url = base_url.rstrip("/")
         if base_url.endswith("/v1"):
             base_url = base_url[: -len("/v1")]
+        self.base_url = base_url
         self.chat_url = f"{base_url}/api/chat"
         self.num_ctx = num_ctx
 
     def context_window(self, model: str) -> int | None:
         # we set num_ctx on every request, so that is the window, whatever the model's default
         return self.num_ctx
+
+    def _lines(self, resp: Any) -> Iterator[bytes]:
+        try:
+            yield from resp
+        except (OSError, http.client.HTTPException) as e:
+            raise OllamaConnectionError(
+                f"lost the connection to {self.base_url} before the reply was complete ({e}); please try again"
+            ) from e
 
     def stream(
         self,
@@ -116,21 +125,28 @@ class OllamaProvider:
             headers={"Content-Type": "application/json"},
         )
         try:
-            resp = urllib.request.urlopen(req, context=ssl_context())
+            # no time limit: loading a large model or reading a long prompt can take minutes
+            resp = open_ollama(req)
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"Ollama error {e.code}: {e.read().decode('utf-8', 'replace')}") from e
+        except (OSError, http.client.HTTPException) as e:
+            raise OllamaConnectionError(explain_connection_error(self.base_url, e)) from e
 
         text = ""
         calls: list[ToolCallBlock] = []
         usage = Usage()
         stop_reason: StopReason = "stop"
 
-        # the response is NDJSON: one JSON object per line
-        with resp:
-            for line in resp:
+        # the response is NDJSON: one JSON object per line, ending with one that has "done": true
+        finished = False
+        with resp:  # closes the connection right away if the user cancels
+            for line in self._lines(resp):
                 if not line.strip():
                     continue
-                chunk = json.loads(line)
+                try:
+                    chunk = json.loads(line)
+                except ValueError:
+                    raise OllamaConnectionError(f"{self.base_url} sent an incomplete or invalid reply; please try again") from None
                 if "error" in chunk:
                     raise RuntimeError(f"Ollama error: {chunk['error']}")
                 msg = chunk.get("message") or {}
@@ -151,9 +167,13 @@ class OllamaProvider:
                         ToolCallBlock(id=tc.get("id") or f"call_{len(calls)}", name=fn.get("name", ""), arguments=args)
                     )
                 if chunk.get("done"):
+                    finished = True
                     if chunk.get("done_reason") == "length":
                         stop_reason = "length"
                     usage = Usage(chunk.get("prompt_eval_count", 0), chunk.get("eval_count", 0))
+
+        if not finished:  # never act on half a reply, e.g. when the network or the server went down
+            raise OllamaConnectionError(f"{self.base_url} closed the connection before the reply was complete; please try again")
 
         content: list[ContentBlock] = [TextBlock(text)] if text else []
         content.extend(calls)
@@ -163,8 +183,8 @@ class OllamaProvider:
         yield Done(AssistantMessage(content=content, usage=usage, stop_reason=stop_reason))
 
 
-def create_ollama() -> OllamaProvider:
+def create_ollama(base_url: str | None = None) -> OllamaProvider:
     return OllamaProvider(
-        base_url=os.environ.get("OLLAMA_BASE_URL", DEFAULT_BASE_URL),
+        base_url=base_url or os.environ.get("OLLAMA_BASE_URL") or DEFAULT_BASE_URL,
         num_ctx=int(os.environ.get("GENCODE_NUM_CTX", DEFAULT_NUM_CTX)),
     )
